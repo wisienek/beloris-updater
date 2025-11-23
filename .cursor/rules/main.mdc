@@ -1,0 +1,274 @@
+---
+alwaysApply: true
+---
+
+# Bella Updater - Cursor Rules
+
+## Project Overview
+This is a Tauri desktop application for Windows that serves as a mod updater for Minecraft servers. It downloads and manages CurseForge mod packages with a focus on clean architecture and type safety.
+
+## Tech Stack
+- **Framework**: React 19 with TypeScript
+- **Build Tool**: Vite
+- **Desktop**: Tauri 2.x (latest stable)
+- **Styling**: Tailwind CSS (utility-first, no heavy UI libraries)
+- **Reactive Programming**: RxJS 7.x (core for all reactive operations)
+- **Validation**: Zod (for all external data validation)
+- **State Management**: Zustand or Jotai (lightweight, TypeScript-first)
+- **HTTP Client**: Ky (modern, lightweight alternative to axios)
+- **Linting/Formatting**: BiomeJS
+
+## Architecture: Hexagonal (Ports & Adapters)
+
+### Core Principles
+- **Domain Layer**: Pure business logic, no framework dependencies
+- **Application Layer**: Use cases and application services
+- **Infrastructure Layer**: External adapters (API clients, file system, Tauri commands)
+- **Presentation Layer**: React components and UI logic
+
+### Directory Structure
+```
+src/
+├── domain/
+│   ├── entities/          # Domain models (Mod, ModPack, Download)
+│   ├── repositories/      # Repository interfaces (ports)
+│   └── services/          # Domain services
+├── application/
+│   ├── use-cases/         # Application use cases
+│   └── ports/             # Input/output port interfaces
+├── infrastructure/
+│   ├── repositories/      # Repository implementations
+│   ├── api/               # CurseForge API client
+│   ├── filesystem/        # File system operations
+│   └── tauri/             # Tauri command wrappers
+├── presentation/
+│   ├── components/        # React components
+│   ├── hooks/             # React hooks
+│   ├── streams/           # RxJS observables for UI
+│   └── stores/            # State management
+└── shared/
+    ├── types/             # Shared types and interfaces
+    ├── schemas/           # Zod validation schemas
+    └── utils/             # Utility functions
+```
+
+## Code Style & Conventions
+
+### TypeScript
+- **Strict Mode**: Enable all strict TypeScript flags
+- **No Any/Unknown**: Avoid `any` and `unknown` unless absolutely necessary for external untyped APIs
+- Use explicit return types for all functions
+- Use `type` imports: `import type { ... }`
+- Prefer `interface` for object shapes, `type` for unions/intersections/utilities
+- Use branded types for domain primitives (ModId, FilePath, etc.)
+- Never leave comments unless documenting complex business logic
+
+### Domain Modeling
+```typescript
+type ModId = string & { readonly __brand: 'ModId' };
+type FileHash = string & { readonly __brand: 'FileHash' };
+
+interface Mod {
+  id: ModId;
+  name: string;
+  version: string;
+  fileHash: FileHash;
+  downloadUrl: string;
+}
+
+interface ModRepository {
+  findById(id: ModId): Observable<Mod>;
+  save(mod: Mod): Observable<void>;
+  list(): Observable<Mod[]>;
+}
+```
+
+### Zod Validation
+- Define schemas for ALL external data (API responses, file contents, user input)
+- Place schemas in `src/shared/schemas/`
+- Use `.parse()` for sync validation, `.parseAsync()` for async
+- Create type inference helpers: `type ModDTO = z.infer<typeof ModDTOSchema>`
+- Validate at the infrastructure layer boundary
+
+```typescript
+const CurseForgeModSchema = z.object({
+  id: z.number().transform(String),
+  name: z.string().min(1),
+  downloadUrl: z.string().url(),
+  fileHash: z.string().min(1),
+  dateModified: z.string().datetime(),
+});
+
+type CurseForgeModDTO = z.infer<typeof CurseForgeModSchema>;
+```
+
+### React
+- Functional components only
+- Use custom hooks to encapsulate logic
+- Keep components pure and dumb when possible
+- Extract business logic to use cases
+- Props should use explicit interfaces
+- Never pass RxJS subscriptions directly to components - convert to React state
+
+```typescript
+interface ModListProps {
+  onModSelect: (modId: ModId) => void;
+}
+
+export function ModList({ onModSelect }: ModListProps) {
+  const { mods, loading, error } = useModList();
+  
+  if (loading) return <LoadingSpinner />;
+  if (error) return <ErrorMessage message={error} />;
+  
+  return (
+    <ul className="space-y-2">
+      {mods.map(mod => (
+        <ModListItem key={mod.id} mod={mod} onSelect={onModSelect} />
+      ))}
+    </ul>
+  );
+}
+```
+
+### RxJS Patterns
+- RxJS is the PRIMARY reactive mechanism for:
+  - Download progress tracking
+  - File extraction progress
+  - Concurrent operations management
+  - Event streams
+  - State updates
+- Always handle errors with `catchError`
+- Always unsubscribe (use `useEffect` cleanup or `takeUntil`)
+- Prefer operators: `switchMap`, `mergeMap`, `concatMap` based on use case
+- Use `shareReplay(1)` for hot observables that should cache
+- Use `BehaviorSubject` for stateful streams
+- Never subscribe inside components - use custom hooks
+
+```typescript
+class DownloadService {
+  downloadMod(mod: Mod): Observable<DownloadProgress> {
+    return this.httpClient.download(mod.downloadUrl).pipe(
+      map(event => this.mapToProgress(event)),
+      retry({ count: 3, delay: 1000 }),
+      catchError(error => {
+        return throwError(() => new DownloadError(mod.id, error));
+      }),
+    );
+  }
+}
+
+function useModDownload(modId: ModId) {
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  
+  useEffect(() => {
+    const subscription = downloadService.downloadMod(mod).subscribe({
+      next: setProgress,
+      error: setError,
+    });
+    
+    return () => subscription.unsubscribe();
+  }, [modId]);
+  
+  return { progress, error };
+}
+```
+
+### Styling
+- Tailwind CSS utility classes exclusively
+- No inline styles
+- Use semantic class groupings
+- Mobile-first responsive design
+- Dark mode support via Tailwind utilities
+- Create component variants with `clsx` or `cva`
+
+### Tauri Integration
+- Wrap ALL Tauri commands in infrastructure layer
+- Use Zod to validate command responses
+- Handle Windows paths correctly (backslashes)
+- Use Tauri event system for cross-layer communication
+- Never call `invoke` directly from components
+
+```typescript
+class TauriFileSystemAdapter implements FileSystemPort {
+  async readFile(path: FilePath): Promise<string> {
+    const result = await invoke<unknown>('read_file', { path });
+    return FileContentSchema.parse(result);
+  }
+  
+  watchDirectory(path: FilePath): Observable<FileSystemEvent> {
+    return new Observable(subscriber => {
+      const unlisten = listen<unknown>('fs-event', event => {
+        const parsed = FileSystemEventSchema.parse(event.payload);
+        subscriber.next(parsed);
+      });
+      
+      return () => unlisten.then(fn => fn());
+    });
+  }
+}
+```
+
+### Error Handling
+- Create custom error classes in domain layer
+- Use Result types or Either pattern for expected errors
+- Throw exceptions only for unexpected errors
+- Display user-friendly messages in UI
+- Log technical details for debugging
+- Use RxJS `catchError` for observable streams
+
+```typescript
+class ModNotFoundError extends Error {
+  constructor(public readonly modId: ModId) {
+    super(`Mod not found: ${modId}`);
+    this.name = 'ModNotFoundError';
+  }
+}
+
+type Result<T, E = Error> = 
+  | { success: true; data: T }
+  | { success: false; error: E };
+```
+
+### Performance
+- Lazy load routes with `React.lazy`
+- Use `React.memo` for expensive pure components
+- Debounce user input with RxJS `debounceTime`
+- Use `useMemo` and `useCallback` judiciously
+- Optimize RxJS streams (avoid nested subscriptions)
+- Consider virtualization for large lists
+
+### Testing
+- Unit test domain logic (pure functions)
+- Mock infrastructure adapters
+- Test use cases with mocked repositories
+- Use `rxjs-marbles` for testing observables
+- Integration tests for critical paths
+
+## CurseForge Integration
+- Validate ALL API responses with Zod schemas
+- Implement exponential backoff retry logic
+- Track download progress with RxJS observables
+- Verify file hashes after download
+- Handle rate limiting appropriately
+- Cache API responses when appropriate
+
+## BiomeJS
+- Run `biome check` before committing
+- Configure `biome.json` for project standards
+- Auto-fix on save in IDE
+- Enforce import ordering
+
+## Additional Best Practices
+- Use dependency injection for testability
+- Keep use cases single-purpose
+- Validate at system boundaries only
+- Use branded types to prevent primitive obsession
+- Document complex domain logic only
+- Prefer composition over inheritance
+- Make illegal states unrepresentable with types
+
+## Git
+- Write clear commit messages
+- Keep commits focused and atomic
