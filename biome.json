@@ -6,7 +6,7 @@
 		"useIgnoreFile": true
 	},
 	"files": {
-		"include": [
+		"includes": [
 			"src/**/*.ts",
 			"src/**/*.tsx",
 			"src/**/*.js",
